@@ -1,0 +1,5 @@
+node_modules/
+miners/
+.env
+.env.*
+.DS_Store

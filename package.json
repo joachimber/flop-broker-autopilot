@@ -1,0 +1,35 @@
+{
+  "name": "flop-broker-autopilot",
+  "version": "0.1.0",
+  "description": "Multi-model endpoint discovery, cryptographic info-proof admission (flop-static-miners/v1), and fee-multiplier guard sidecar for FLOP Network brokers",
+  "author": "joachimber",
+  "license": "MIT",
+  "type": "module",
+  "homepage": "https://flopmesh.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/joachimber/flop-broker-autopilot.git"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "flop-broker-autopilot": "./src/broker-autopilot.mjs"
+  },
+  "scripts": {
+    "start": "node ./src/broker-autopilot.mjs",
+    "dry-run": "node ./src/broker-autopilot.mjs --once --dry-run --limit-per-model 3",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@flop-labs/sdk": "0.18.0"
+  },
+  "keywords": [
+    "flop",
+    "flop-network",
+    "broker",
+    "gateway",
+    "discovery",
+    "info-proof"
+  ]
+}

@@ -1,0 +1,22 @@
+# Drop-in Docker Compose extension for FLOP Labs' `tools/broker/compose.yaml`
+# Runs `flop-broker-autopilot` alongside FLOP's official `broker-gateway` so:
+#   1. Multi-model, multi-miner HTTPS endpoints are discovered & cryptographically `info-proof` verified automatically
+#   2. `miners/static-miners.json` is atomically renewed every 15m (instead of expiring every 24h with 1 single miner)
+#   3. Warm channels are preserved when L1 `transactionPayment.nextFeeMultiplier` spikes above `FLOP_MAX_FEE_MULTIPLIER`
+
+services:
+  broker-autopilot:
+    image: node:22-slim
+    working_dir: /app
+    volumes:
+      - .:/app:ro
+      - ./miners:/out
+    environment:
+      FLOP_NETWORK: testnet
+      FLOP_MINERS_PER_MODEL: "5"
+      FLOP_MAX_FEE_MULTIPLIER: "50"
+      FLOP_AUTOPILOT_INTERVAL_MIN: "15"
+      MAX_BUDGET_FLOP: "1"
+      GATEWAY_STATIC_MINERS_FILE: /out/static-miners.json
+    command: ["node", "./src/broker-autopilot.mjs"]
+    restart: unless-stopped
