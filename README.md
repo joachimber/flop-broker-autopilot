@@ -36,10 +36,13 @@ Discovers live miner HTTPS endpoints, verifies their signed chain offers + encla
 node ./src/broker-autopilot.mjs \
   --once \
   --models qwen/qwen3-14b,qwen/qwen3-8b,qwen/qwen3-4b \
-  --limit-per-model 5 \
+  --limit-per-model 8 \
   --max-budget-flop 10 \
+  --prefer-operator YOUR_OPERATOR_NAME \
   --out ~/flop-broker/miners/static-miners.json
 ```
+
+*(If you also run your own miners, pass `--prefer-operator <name>` to include your fleet first alongside a diverse pool of independent operators; omit it if you only run a broker.)*
 
 ### Step 3 — Start (or restart) your broker with the patch overlay
 
@@ -59,7 +62,8 @@ To adjust the escrow cap or transaction tip later, edit `BROKER_MAX_MIN_ESCROW_F
 | `BROKER_MAX_MIN_ESCROW_FLOP` (`--max-min-escrow`) | `10` | Highest miner `minEscrow` (in FLOP) `broker-gateway` accepts when opening a channel (`#4446`). |
 | `BROKER_TX_TIP_FLOP` (`--tip`) | `0.2` | Priority tip (in FLOP) attached to broker channel opens, settlements, and timeouts (`#4396`). Set `0` to disable. |
 | `BROKER_FINALITY_WAIT_MS` (`--finality-wait-ms`) | `120000` | How long (in ms) `broker-gateway` waits for block finality before marking an opening unknown (`#4396`). |
-| `--limit-per-model` | `5` | Number of `info-proof`-verified miners kept in `static-miners.json` per model. |
+| `--limit-per-model` | `8` | Number of `info-proof`-verified miners kept in `static-miners.json` per model (spread across multiple operators). |
+| `--prefer-operator` | *(none)* | Optional operator name(s) or domain substring to prioritize first before filling remaining slots from the public pool. |
 | `--max-fee-multiplier` | `150` | Holds existing warm routes instead of rotating miners when `transactionPayment.nextFeeMultiplier` exceeds this cap. |
 
 See [`examples/compose.autopilot.yaml`](examples/compose.autopilot.yaml) to keep `broker-autopilot.mjs` running continuously as a sidecar container so routes never expire after 24 hours.

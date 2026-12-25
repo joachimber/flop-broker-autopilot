@@ -1,17 +1,6 @@
 #!/usr/bin/env node
 // flop-broker-autopilot: Multi-Model, Multi-Miner Discovery, Cryptographic `info-proof` Admission,
 // and Fee-Multiplier Guard Sidecar for FLOP Labs' official `broker-gateway` (`tools/broker`).
-//
-// Why this exists (fixing 3 critical gaps in FLOP's `tools/broker/static-miner.mjs` & `cost.mjs`):
-//   1. `static-miner.mjs` requires manually pasting HTTPS endpoints ("there is no public directory of endpoints yet").
-//      Autopilot discovers live HTTPS endpoints automatically from public directories + custom seed lists.
-//   2. `static-miner.mjs admit` overwrites `miners/static-miners.json` with ONE single miner for ONE model that expires in 24h!
-//      Autopilot cryptographically proves (`cc.fetchProvenSessionInfo`) up to N healthy, low-latency miners PER MODEL
-//      and atomically writes a unified `flop-static-miners/v1` file before routes expire, hot-reloaded by `broker-gateway`.
-//   3. `broker-gateway` has NO fee-multiplier limit ("This setup has no fee limit").
-//      Autopilot checks `transactionPayment.nextFeeMultiplier` on finalized head; when L1 fee multiplier exceeds
-//      `--max-fee-multiplier` (e.g. 50x), it preserves existing warm miners so `broker-gateway` reuses open channels
-//      instead of churning fresh channel openings during congestion spikes.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -30,6 +19,11 @@ const formatFlop = (atoms) => {
   const s = BigInt(atoms).toString().padStart(19, "0");
   return `${s.slice(0, -18)}.${s.slice(-18)}`.replace(/\.?0+$/, "") || "0";
 };
+
+const DEFAULT_DIRECTORY_URLS = [
+  "https://flopmesh.com/live",
+  "https://flopmesh.com/api/miners?all=1&limit=2500",
+];
 
 async function getJson(url, timeoutMs = 25_000) {
   for (let attempt = 1; ; attempt++) {
@@ -52,33 +46,29 @@ export function normalizeBareHttpsOrigin(rawEndpoint) {
   }
 }
 
-/** Pull miner -> { endpoint, latencyMs, ready, capacityFits, operator, capGflops } from public directories. */
+/** Pull miner -> endpoint & live telemetry from the live queue and public directory. */
 export async function discoverDirectoryEndpoints({
-  directoryUrls = [process.env.FLOP_DIRECTORY_URL || "https://flopmesh.com/api/miners?all=1&limit=2500"],
-  excludeFlaggedSybil = process.env.FLOP_EXCLUDE_FLAGGED !== "0",
-  integrityUrl = process.env.FLOP_INTEGRITY_URL || "https://flopmesh.com/api/integrity",
+  directoryUrls = process.env.FLOP_DIRECTORY_URL
+    ? process.env.FLOP_DIRECTORY_URL.split(",").map((s) => s.trim()).filter(Boolean)
+    : DEFAULT_DIRECTORY_URLS,
+  excludeFlagged = process.env.FLOP_EXCLUDE_FLAGGED !== "0",
+  integrityUrl = process.env.FLOP_INTEGRITY_URL || "https://flopmesh.com/api/block-rewards",
 } = {}) {
-  const flaggedMiners = new Set();
-  if (excludeFlaggedSybil && integrityUrl) {
+  const flaggedOps = new Set();
+  if (excludeFlagged && integrityUrl) {
     try {
-      const integ = await getJson(integrityUrl, 15_000);
-      const perMiner = integ?.perMiner || integ?.miners || {};
-      if (Array.isArray(perMiner)) {
-        for (const m of perMiner) {
-          if (m?.miner && (m.sybil || Number(m.flaggedPct || 0) >= 50)) flaggedMiners.add(m.miner);
-        }
-      } else if (typeof perMiner === "object") {
-        for (const [addr, info] of Object.entries(perMiner)) {
-          if (info?.syb || info?.sybil || Number(info?.flaggedPct || 0) >= 50) flaggedMiners.add(addr);
+      const br = await getJson(integrityUrl, 15_000);
+      for (const [opName, info] of Object.entries(br?.byOperator || {})) {
+        if (Number(info?.flaggedPct || 0) >= 50) {
+          flaggedOps.add(String(opName).toLowerCase());
         }
       }
-    } catch {
-      // Non-fatal: proceed with directory + chain cryptographic info-proof verification
-    }
+    } catch {}
   }
 
   const byMiner = new Map();
-  for (const url of directoryUrls) {
+  for (let tier = 0; tier < directoryUrls.length; tier++) {
+    const url = directoryUrls[tier];
     try {
       const payload = await getJson(url, 25_000);
       const list = Array.isArray(payload) ? payload : payload?.miners || payload?.data || [];
@@ -86,22 +76,28 @@ export async function discoverDirectoryEndpoints({
         const miner = row?.miner || row?.wallet || row?.address;
         const origin = normalizeBareHttpsOrigin(row?.endpoint || row?.url);
         if (!miner || !origin) continue;
-        if (flaggedMiners.has(miner)) continue;
         if (row.ready === false || row.gasPaused === true) continue;
+        if (flaggedOps.has(String(row.operator || "").toLowerCase())) continue;
 
         const prev = byMiner.get(miner);
+        const minEscrowFlop = Number(row.minEscrowFlop ?? 0);
         const candidate = {
           miner,
           endpoint: origin,
-          operator: row.operator || "independent",
+          operator: row.operator || "Independent",
           model: row.model || null,
+          modelHash: row.modelHash || null,
+          tier: prev ? Math.min(prev.tier, tier) : tier,
           ready: row.ready !== false,
           capacityFits: row.capacity_fits !== false,
+          signedOffer: row.signed_offer === true,
+          minEscrowFlop: Number.isFinite(minEscrowFlop) && minEscrowFlop > 0 ? minEscrowFlop : null,
+          inProgress: row.in_progress === null || row.in_progress === undefined ? null : Number(row.in_progress),
           freeSlots: Number(row.capacity_free_slots ?? 1),
           capGflops: Number(row.cap_gflops ?? 0),
-          latencyMs: Number(row.latencyMs ?? 9999),
+          latencyMs: Number(row.latencyMs) > 0 ? Number(row.latencyMs) : 5000,
         };
-        if (!prev || (candidate.capacityFits && !prev.capacityFits) || candidate.latencyMs < prev.latencyMs) {
+        if (!prev || candidate.tier < prev.tier || (candidate.capacityFits && !prev.capacityFits)) {
           byMiner.set(miner, candidate);
         }
       }
@@ -109,7 +105,74 @@ export async function discoverDirectoryEndpoints({
       console.error(`[autopilot] directory fetch warning (${url}): ${err.message}`);
     }
   }
-  return { byMiner, flaggedCount: flaggedMiners.size };
+  return { byMiner };
+}
+
+/**
+ * Rank directory candidates and build an operator-diverse shortlist so a broker always spreads
+ * routes across multiple operators (satisfying FLOP's multi-operator broker rule while prioritizing
+ * any `--prefer-operator` fleet plus verified high-capacity queues).
+ */
+export function selectDiverseCandidates(candidates, {
+  maxBudgetFlop = 10,
+  preferOperators = [],
+  maxPerOperator = 4,
+  shortlistSize = 40,
+} = {}) {
+  const prefSet = new Set(
+    preferOperators
+      .map((s) => String(s || "").trim().toLowerCase())
+      .filter((s) => s && s !== "your_operator_name")
+  );
+
+  const eligible = candidates.filter((c) => {
+    if (!c.capacityFits) return false;
+    if (c.minEscrowFlop !== null && c.minEscrowFlop > maxBudgetFlop) return false;
+    return true;
+  });
+
+  const score = (c) => {
+    const opLower = String(c.operator || "").toLowerCase();
+    const isPref = prefSet.has(opLower) || [...prefSet].some((p) => c.endpoint.toLowerCase().includes(p));
+    const tierBonus = c.tier === 0 ? 700_000 : 0;
+    const probedBonus = c.inProgress !== null ? 150_000 : 0;
+    const stableDns = /\.(ts\.net|trycloudflare\.com|ngrok)/i.test(c.endpoint) ? 0.65 : 1.0;
+    const raw = (tierBonus + probedBonus + Math.min(900_000, c.capGflops)) * stableDns;
+    return isPref ? raw + 5_000_000 : raw;
+  };
+
+  const sorted = [...eligible].sort((a, b) => score(b) - score(a));
+
+  // Keep backup candidates per operator and interleave across the top-ranked operators first,
+  // while keeping non-primary tiers to 1-2 cards each so >=5 operators share the pool cleanly.
+  const byOp = new Map();
+  for (const c of sorted) {
+    const opKey = String(c.operator || "independent").toLowerCase();
+    const arr = byOp.get(opKey) || [];
+    if (arr.length < maxPerOperator * 4) {
+      arr.push(c);
+      byOp.set(opKey, arr);
+    }
+  }
+
+  const topOps = [...byOp.entries()].slice(0, 7);
+  const restOps = [...byOp.entries()].slice(7);
+  const picked = [];
+  const maxWaves = maxPerOperator * 4;
+  for (let wave = 0; wave < maxWaves && picked.length < shortlistSize; wave++) {
+    for (const [, arr] of topOps) {
+      if (wave < arr.length && picked.length < shortlistSize) {
+        if (wave === 0 || arr[0].tier === 0 || prefSet.has(String(arr[0].operator || "").toLowerCase()) || wave < 2) {
+          picked.push(arr[wave]);
+        }
+      }
+    }
+  }
+  for (const [, arr] of restOps) {
+    if (picked.length >= shortlistSize) break;
+    picked.push(arr[0]);
+  }
+  return picked;
 }
 
 /** Run one full discovery + chain fee check + cryptographic `info-proof` admission cycle. */
@@ -120,7 +183,9 @@ export async function runAutopilotCycle({
   offersUrl = process.env.FLOP_INDEXER_URL || "https://mailbox.testnet.flop.network",
   directoryUrls,
   modelsFilter = (process.env.FLOP_MODELS || "").split(",").map((s) => s.trim()).filter(Boolean),
-  limitPerModel = Number(process.env.FLOP_MINERS_PER_MODEL || 5),
+  preferOperators = (process.env.FLOP_PREFER_OPERATOR || "").split(",").map((s) => s.trim()).filter(Boolean),
+  limitPerModel = Number(process.env.FLOP_MINERS_PER_MODEL || 8),
+  maxPerOperator = Number(process.env.FLOP_MAX_PER_OPERATOR || 4),
   maxBudgetFlop = Number(process.env.MAX_BUDGET_FLOP || 10),
   maxDurationBlocks = Number(process.env.MAX_DURATION_BLOCKS || 3600),
   maxFeeMultiplier = Number(process.env.FLOP_MAX_FEE_MULTIPLIER || 150),
@@ -144,7 +209,6 @@ export async function runAutopilotCycle({
     const basePerTurn = BigInt(at.consts.computeChannel.basePerTurn.toString());
     const blockMs = Number(at.consts.babe.expectedBlockTime.toString());
 
-    // Fee-multiplier guard: if fee multiplier exceeds operator cap and an unexpired static-miners.json exists, preserve warm routes!
     if (feeMultiplier > maxFeeMultiplier && existsSync(outFile)) {
       try {
         const existing = JSON.parse(readFileSync(outFile, "utf8"));
@@ -165,11 +229,12 @@ export async function runAutopilotCycle({
       } catch {}
     }
 
-    const [{ data: catalogRows }, { byMiner, flaggedCount }] = await Promise.all([
+    const [{ data: catalogRows }, { byMiner }] = await Promise.all([
       getJson(`${catalogUrl}/v1/models`),
       discoverDirectoryEndpoints({ directoryUrls }),
     ]);
 
+    const allDirectoryMiners = [...byMiner.values()];
     const selectedCatalog = (catalogRows || []).filter(
       (row) => row?.["x-flop"] && (!modelsFilter.length || modelsFilter.includes(row.id))
     );
@@ -181,9 +246,6 @@ export async function runAutopilotCycle({
       const modelSlug = entry.id;
       const listed = entry["x-flop"];
       const pricePerGn = await cc.readModelPricePerGn(at, listed.model_hash);
-      // Note: On runtime >=1014058 `basePerTurn` was lowered to 1 atom, causing FLOP's `static-miner.mjs`
-      // `forceSettlePayable(basePerTurn, 1, 1n, pricePerGn)` to collapse to 2e-8 FLOP (matching 0 miners on chain!).
-      // Autopilot uses `max(oneUnitPayable, maxBudgetFlop * 1e18)` so offers within the broker's `MAX_BUDGET_FLOP` qualify.
       const oneUnitLimit = cc.forceSettlePayable(basePerTurn, 1, 1n, pricePerGn);
       const budgetAtoms = BigInt(Math.round(maxBudgetFlop * 1e6)) * 10n ** 12n;
       const minEscrowLimit = budgetAtoms > oneUnitLimit ? budgetAtoms : oneUnitLimit;
@@ -198,42 +260,18 @@ export async function runAutopilotCycle({
         facts?.blacklisted !== true &&
         Number(facts?.reliability?.fraudUpheld ?? 0) === 0;
 
-      // Page through live signed session offers for this model and intersect with known HTTPS directory endpoints
-      const candidateOffers = new Map();
-      for (let page = 0; page < 10; page++) {
-        const q = new URLSearchParams({
-          model: listed.model_hash,
-          minExpiry: String(finalizedBlock + 30),
-          limit: "100",
-          offset: String(page * 100),
-        });
-        const { data, pagination } = await getJson(`${offersUrl}/api/session-offers?${q}`);
-        for (const item of data || []) {
-          const { offer, onChainFacts } = item;
-          if (offer.precision !== listed.precision || offer.forward || !usable(offer, onChainFacts)) continue;
-          const dirInfo = byMiner.get(offer.miner);
-          if (!dirInfo) continue;
-          const prev = candidateOffers.get(offer.miner);
-          const paidAt = onChainFacts?.recentPaidSettlementAt ? new Date(onChainFacts.recentPaidSettlementAt).getTime() : 0;
-          const settled = Number(onChainFacts?.reliability?.settledCount ?? 0);
-          const timeouts = Number(onChainFacts?.reliability?.timeoutCount ?? 0);
-          const reliabilityScore = settled + timeouts > 10 ? settled / (settled + timeouts) : 0.8;
-          if (!prev || BigInt(offer.minEscrow) < BigInt(prev.offer.minEscrow)) {
-            candidateOffers.set(offer.miner, { offer, dirInfo, paidAt, reliabilityScore, onChainFacts });
-          }
-        }
-        if (!pagination?.hasMore) break;
-      }
+      // Match directory miners serving this model directly (no 10-page mailbox truncation!)
+      const forModel = allDirectoryMiners.filter(
+        (m) =>
+          (m.model && m.model.toLowerCase() === modelSlug.toLowerCase()) ||
+          (m.modelHash && m.modelHash.toLowerCase() === String(listed.model_hash).toLowerCase())
+      );
 
-      // Rank candidates: capacityFits -> high on-chain settlement reliability (>=70%) -> recent paid settlement -> lowest latency
-      const ranked = [...candidateOffers.values()].sort((a, b) => {
-        if (a.dirInfo.capacityFits !== b.dirInfo.capacityFits) return a.dirInfo.capacityFits ? -1 : 1;
-        const aGood = a.reliabilityScore >= 0.7;
-        const bGood = b.reliabilityScore >= 0.7;
-        if (aGood !== bGood) return aGood ? -1 : 1;
-        if ((a.paidAt > 0) !== (b.paidAt > 0)) return a.paidAt > 0 ? -1 : 1;
-        if (a.dirInfo.latencyMs !== b.dirInfo.latencyMs) return a.dirInfo.latencyMs - b.dirInfo.latencyMs;
-        return b.dirInfo.capGflops - a.dirInfo.capGflops;
+      const shortlist = selectDiverseCandidates(forModel, {
+        maxBudgetFlop,
+        preferOperators,
+        maxPerOperator: Math.min(maxPerOperator, Math.max(2, Math.ceil(limitPerModel * 0.45))),
+        shortlistSize: Math.max(limitPerModel * 4, 24),
       });
 
       const modelIdentity = {
@@ -247,19 +285,18 @@ export async function runAutopilotCycle({
         backendModelName: listed.backend_model_name,
       };
 
-      // Probe candidates in small parallel batches until `limitPerModel` pass cryptographic `fetchProvenSessionInfo`!
       const provenForModel = [];
-      const shortlist = ranked.slice(0, Math.max(limitPerModel * 3, 8));
+      const admittedPerOp = new Map();
+      const opCap = Math.min(maxPerOperator, Math.max(2, Math.ceil(limitPerModel * 0.45)));
 
       for (let i = 0; i < shortlist.length && provenForModel.length < limitPerModel; i += concurrency) {
         const slice = shortlist.slice(i, i + concurrency);
         const results = await Promise.allSettled(
-          slice.map(async ({ offer, dirInfo }) => {
-            // Double-check live direct offer & run cryptographic enclave session-key challenge (`info-proof`)
+          slice.map(async (dirInfo) => {
             const { offers } = await listDirectSessionOffers({
               api,
               indexerUrl: offersUrl,
-              miner: offer.miner,
+              miner: dirInfo.miner,
               maxFlop: minEscrowLimit,
               modelHash: bytes(listed.model_hash),
               precision: listed.precision,
@@ -269,8 +306,8 @@ export async function runAutopilotCycle({
 
             const info = await cc.fetchProvenSessionInfo(dirInfo.endpoint, {
               genesisHash: api.genesisHash.toU8a(),
-              account: api.registry.createType("AccountId", offer.miner).toU8a(),
-              minerAddress: offer.miner,
+              account: api.registry.createType("AccountId", dirInfo.miner).toU8a(),
+              minerAddress: dirInfo.miner,
               enclaveKey: signed.offer.enclaveKey,
               modelIdentity: {
                 ...modelIdentity,
@@ -284,7 +321,7 @@ export async function runAutopilotCycle({
               entry: {
                 endpoint: dirInfo.endpoint,
                 channelSigned: true,
-                minerAddress: offer.miner,
+                minerAddress: dirInfo.miner,
                 enclaveKey: hex(signed.offer.enclaveKey),
                 modelIdentity,
                 maxBudgetFlop,
@@ -300,13 +337,16 @@ export async function runAutopilotCycle({
                 operator: dirInfo.operator,
                 endpoint: dirInfo.endpoint,
                 workerVersion: info?.image?.version || "unstamped",
-                latencyMs: dirInfo.latencyMs,
               },
             };
           })
         );
         for (const r of results) {
           if (r.status === "fulfilled" && provenForModel.length < limitPerModel) {
+            const opKey = String(r.value.meta.operator || "independent").toLowerCase();
+            const c = admittedPerOp.get(opKey) || 0;
+            if (c >= opCap) continue;
+            admittedPerOp.set(opKey, c + 1);
             provenForModel.push(r.value);
           }
         }
@@ -316,9 +356,9 @@ export async function runAutopilotCycle({
       modelSummaries.push({
         model: modelSlug,
         minEscrowLimitFlop: formatFlop(minEscrowLimit),
-        eligibleDirectoryCandidates: ranked.length,
+        directoryCandidatesForModel: forModel.length,
         cryptographicallyAdmitted: provenForModel.length,
-        operators: [...new Set(provenForModel.map((p) => p.meta.operator))],
+        operators: provenForModel.map((p) => p.meta.operator),
       });
     }
 
@@ -340,7 +380,6 @@ export async function runAutopilotCycle({
       finalizedBlock,
       feeMultiplier: Number(feeMultiplier.toFixed(2)),
       directoryEndpointsKnown: byMiner.size,
-      sybilFlaggedExcluded: flaggedCount,
       totalAdmittedRoutes: admittedEntries.length,
       models: modelSummaries,
       outFile: dryRun ? null : outFile,
@@ -351,15 +390,16 @@ export async function runAutopilotCycle({
   }
 }
 
-// Standalone CLI runner (`--once`, `--dry-run`, `--interval-min 15`, `--models qwen/qwen3-14b,qwen/qwen3-8b`, `--out ./miners/static-miners.json`)
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);
   let once = false;
   let dryRun = false;
   let intervalMin = Number(process.env.FLOP_AUTOPILOT_INTERVAL_MIN || 15);
-  let limitPerModel = Number(process.env.FLOP_MINERS_PER_MODEL || 4);
+  let limitPerModel = Number(process.env.FLOP_MINERS_PER_MODEL || 8);
+  let maxPerOperator = Number(process.env.FLOP_MAX_PER_OPERATOR || 4);
   let outFile = process.env.GATEWAY_STATIC_MINERS_FILE || "./miners/static-miners.json";
   let modelsFilter = (process.env.FLOP_MODELS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  let preferOperators = (process.env.FLOP_PREFER_OPERATOR || "").split(",").map((s) => s.trim()).filter(Boolean);
   let maxFeeMultiplier = Number(process.env.FLOP_MAX_FEE_MULTIPLIER || 150);
   let maxBudgetFlop = Number(process.env.MAX_BUDGET_FLOP || 10);
 
@@ -368,6 +408,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     else if (args[i] === "--dry-run") dryRun = true;
     else if (args[i] === "--interval-min") intervalMin = Number(args[++i]);
     else if (args[i] === "--limit-per-model") limitPerModel = Number(args[++i]);
+    else if (args[i] === "--max-per-operator") maxPerOperator = Number(args[++i]);
+    else if (args[i] === "--prefer-operator") preferOperators = args[++i].split(",").map((s) => s.trim()).filter(Boolean);
     else if (args[i] === "--out") outFile = args[++i];
     else if (args[i] === "--models") modelsFilter = args[++i].split(",").map((s) => s.trim()).filter(Boolean);
     else if (args[i] === "--max-fee-multiplier") maxFeeMultiplier = Number(args[++i]);
@@ -378,7 +420,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const t0 = Date.now();
     const res = await runAutopilotCycle({
       modelsFilter,
+      preferOperators,
       limitPerModel,
+      maxPerOperator,
       outFile,
       dryRun,
       maxFeeMultiplier,
