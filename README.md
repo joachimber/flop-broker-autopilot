@@ -1,5 +1,9 @@
 # flop-broker-autopilot
 
+> **Please use FLOP's official image 0.1.882 instead of the patch in this repository** (25 December 2026). [FLOP's broker guide](https://github.com/flop-labs/network/blob/main/networks/testnet-broker.md) uses it. It has its own settings for higher minimum escrows, tips and waiting times, and it can refresh routes from a directory. FLOP asks operators to remove local patches before they switch.
+>
+> The patch below is only for 0.1.770, and it doesn't fully solve [`flop-labs/network#4446`](https://github.com/flop-labs/network/issues/4446). It lifts the limit in `openingLimit`, but `offerEligibility` still rejects every offer above the request's own quote when an ordinary API key is used.
+
 Drop-in toolkit for [FLOP Testnet brokers](https://github.com/flop-labs/network/blob/main/networks/testnet-broker.md) (`broker-gateway` `0.1.770`).
 
 Fixes the three blockers currently stopping self-hosted brokers from routing to independent miners on runtime `1014058` — without rebuilding FLOP's Cosign-verified Docker image:
